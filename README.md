@@ -10,6 +10,11 @@ A minimal **register-based** JavaScript VM compiler in ~300 lines of Go. It:
 4. XOR-encrypts and base64-encodes it,
 5. and emits a self-contained JS interpreter (handler-table dispatch) that runs it.
 
+It tracks go-fast's **tagged-union** AST: `ast.Expression` / `ast.Statement` are
+value-type discriminated unions rather than boxed interfaces, so the compiler
+switches on `.Kind()` and pulls the concrete node out with a typed accessor
+(`s.MustWhile()`, `e.Identifier()`, ...). `go.mod` already pins the right version.
+
 It's a teaching example of how VM-based obfuscation works, the kind now shipped by
 anti-bot vendors like DataDome and Incapsula. It is intentionally simple: no IR, no
 optimizations, no closures/objects/strings. Part 1 of a series.

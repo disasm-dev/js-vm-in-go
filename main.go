@@ -3,6 +3,10 @@
 // subset with go-fast, compiles to Lua-style register bytecode, serializes
 // that to a binary blob, XOR-encrypts + base64-encodes it, and emits a
 // self-contained JS interpreter (handler-table dispatch) that runs it.
+//
+// This is the tagged-unions build of go-fast: ast.Expression and ast.Statement
+// are value-type discriminated unions rather than boxed interfaces, so we
+// switch on .Kind() and pull the concrete node out with a typed accessor.
 package main
 
 import (
@@ -16,7 +20,6 @@ import (
 
 	"github.com/t14raptor/go-fast/ast"
 	"github.com/t14raptor/go-fast/parser"
-	"github.com/t14raptor/go-fast/token"
 )
 
 // Instruction set (Lua-flavored register machine)
@@ -77,52 +80,58 @@ func (c *Compiler) declare(name string) int {
 
 func (c *Compiler) alloc() int { r := c.top; c.top++; return r } // scratch
 
-// Statements
-func (c *Compiler) stmt(s ast.Stmt) {
-	switch n := s.(type) {
-	case *ast.VariableDeclaration:
-		for _, d := range n.List {
-			name := d.Target.Target.(*ast.Identifier).Name
+// Statements. We switch on the union's Kind() and pull the concrete node out
+// with a Must* accessor.
+func (c *Compiler) stmt(s *ast.Statement) {
+	switch s.Kind() {
+	case ast.StmtVarDecl:
+		for _, d := range s.MustVarDecl().List {
+			name := d.Target.MustIdentifier().Name
 			r := c.declare(name)
-			if d.Initializer != nil && d.Initializer.Expr != nil {
-				c.expr(d.Initializer.Expr, r)
+			if d.Initializer != nil {
+				c.expr(d.Initializer, r)
 			}
 		}
-	case *ast.ExpressionStatement:
-		c.exprStmt(n.Expression.Expr)
-	case *ast.BlockStatement:
-		for _, st := range n.List {
-			c.stmt(st.Stmt)
+	case ast.StmtExpression:
+		c.exprStmt(s.MustExpression().Expression)
+	case ast.StmtBlock:
+		blk := s.MustBlock()
+		for i := range blk.List {
+			c.stmt(&blk.List[i])
 			c.top = c.nvars
 		}
-	case *ast.WhileStatement:
+	case ast.StmtWhile:
+		n := s.MustWhile()
 		top := len(c.code)
-		cond := c.operand(n.Test.Expr)
+		cond := c.operand(n.Test)
 		jmpf := c.emit(JMPF, cond, 0, 0)
 		c.top = c.nvars
-		c.stmt(n.Body.Stmt)
+		c.stmt(n.Body)
 		c.emit(JMP, top, 0, 0)
 		c.code[jmpf].B = len(c.code)
-	case *ast.IfStatement:
-		cond := c.operand(n.Test.Expr)
+	case ast.StmtIf:
+		n := s.MustIf()
+		cond := c.operand(n.Test)
 		jmpf := c.emit(JMPF, cond, 0, 0)
 		c.top = c.nvars
-		c.stmt(n.Consequent.Stmt)
+		c.stmt(n.Consequent)
 		c.code[jmpf].B = len(c.code)
 	default:
-		panic(fmt.Sprintf("unhandled statement %T", s))
+		panic(fmt.Sprintf("unhandled statement %s", s.Kind()))
 	}
 	c.top = c.nvars
 }
 
-func (c *Compiler) exprStmt(e ast.Expr) {
-	switch n := e.(type) {
-	case *ast.AssignExpression:
-		name := n.Left.Expr.(*ast.Identifier).Name
-		c.expr(n.Right.Expr, c.vars[name])
-	case *ast.CallExpression:
-		if isConsoleLog(n.Callee.Expr) && len(n.ArgumentList) == 1 {
-			a := c.operand(n.ArgumentList[0].Expr)
+func (c *Compiler) exprStmt(e *ast.Expression) {
+	switch e.Kind() {
+	case ast.ExprAssign:
+		n := e.MustAssign()
+		name := n.Left.MustIdentifier().Name
+		c.expr(n.Right, c.vars[name])
+	case ast.ExprCall:
+		n := e.MustCall()
+		if isConsoleLog(n.Callee) && len(n.ArgumentList) == 1 {
+			a := c.operand(&n.ArgumentList[0])
 			c.emit(PRINT, a, 0, 0)
 			return
 		}
@@ -133,34 +142,35 @@ func (c *Compiler) exprStmt(e ast.Expr) {
 }
 
 // Expressions. expr compiles e and leaves the result in register dest.
-func (c *Compiler) expr(e ast.Expr, dest int) {
-	switch n := e.(type) {
-	case *ast.NumberLiteral:
-		c.emit(LOADK, dest, c.konst(n.Value), 0)
-	case *ast.Identifier:
-		if r := c.vars[n.Name]; r != dest {
+func (c *Compiler) expr(e *ast.Expression, dest int) {
+	switch e.Kind() {
+	case ast.ExprNumberLit:
+		c.emit(LOADK, dest, c.konst(e.MustNumberLit().Value), 0)
+	case ast.ExprIdentifier:
+		if r := c.vars[e.MustIdentifier().Name]; r != dest {
 			c.emit(MOVE, dest, r, 0)
 		}
-	case *ast.BinaryExpression:
-		b := c.operand(n.Left.Expr)
-		cc := c.operand(n.Right.Expr)
+	case ast.ExprBinary:
+		n := e.MustBinary()
+		b := c.operand(n.Left)
+		cc := c.operand(n.Right)
 		c.emit(binop(n.Operator), dest, b, cc)
-	case *ast.AssignExpression:
-		name := n.Left.Expr.(*ast.Identifier).Name
-		r := c.vars[name]
-		c.expr(n.Right.Expr, r)
+	case ast.ExprAssign:
+		n := e.MustAssign()
+		r := c.vars[n.Left.MustIdentifier().Name]
+		c.expr(n.Right, r)
 		if dest != r {
 			c.emit(MOVE, dest, r, 0)
 		}
 	default:
-		panic(fmt.Sprintf("unhandled expression %T", e))
+		panic(fmt.Sprintf("unhandled expression %s", e.Kind()))
 	}
 }
 
 // operand returns a register holding e's value, allocating scratch only when e
 // isn't already a variable.
-func (c *Compiler) operand(e ast.Expr) int {
-	if id, ok := e.(*ast.Identifier); ok {
+func (c *Compiler) operand(e *ast.Expression) int {
+	if id, ok := e.Identifier(); ok {
 		if r, ok := c.vars[id.Name]; ok {
 			return r
 		}
@@ -171,32 +181,32 @@ func (c *Compiler) operand(e ast.Expr) int {
 }
 
 // binop maps a source operator to the matching opcode.
-func binop(t token.Token) int {
-	switch t {
-	case token.Plus:
+func binop(op ast.BinaryOperator) int {
+	switch op {
+	case ast.BinaryAddition:
 		return ADD
-	case token.Minus:
+	case ast.BinarySubtraction:
 		return SUB
-	case token.Multiply:
+	case ast.BinaryMultiplication:
 		return MUL
-	case token.LessOrEqual:
+	case ast.BinaryLessEqualThan:
 		return LE
-	case token.Less:
+	case ast.BinaryLessThan:
 		return LT
 	}
-	panic("unsupported operator: " + t.String())
+	panic("unsupported operator: " + op.String())
 }
 
-func isConsoleLog(e ast.Expr) bool {
-	m, ok := e.(*ast.MemberExpression)
+func isConsoleLog(e *ast.Expression) bool {
+	m, ok := e.Member()
 	if !ok {
 		return false
 	}
-	obj, ok := m.Object.Expr.(*ast.Identifier)
+	obj, ok := m.Object.Identifier()
 	if !ok || obj.Name != "console" {
 		return false
 	}
-	id, ok := m.Property.Prop.(*ast.Identifier)
+	id, ok := m.Property.Identifier()
 	return ok && id.Name == "log"
 }
 
@@ -288,14 +298,14 @@ while (i <= 5) {
 }
 console.log(total);`
 
-	prog, err := parser.ParseFile(src)
+	prog, err := parser.Parse(src)
 	if err != nil {
 		panic(err)
 	}
 
 	c := &Compiler{vars: map[string]int{}}
-	for _, st := range prog.Body {
-		c.stmt(st.Stmt)
+	for i := range prog.Body {
+		c.stmt(&prog.Body[i])
 	}
 	c.emit(HALT, 0, 0, 0)
 
